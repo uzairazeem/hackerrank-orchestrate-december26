@@ -3,12 +3,19 @@ Evaluator for the HackerRank Orchestrate December 2026 marketing campaign agent.
 
 Reviews each case in output.csv against the evidence base and the client's
 brief, producing one verdict per scored case_id in evaluation/evaluation.md.
+
+The evaluator combines deterministic rule-based checks with LLM-assisted
+judging of reasoning quality, evidence use, and decision validity. LLM calls
+are optional (configured via LLM_API_KEY and LLM_BASE_URL environment
+variables); deterministic checks are used when no model is available.
 """
 
 import csv
 import json
 import os
 import sqlite3
+import urllib.request
+import urllib.error
 from datetime import date
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -17,6 +24,56 @@ OUTPUT_FILE = os.path.join(REPO_ROOT, "output.csv")
 EVAL_FILE = os.path.join(REPO_ROOT, "code", "evaluator", "evaluation.md")
 
 REQUESTS_FILE = os.path.join(DATA_DIR, "marketing_requests.csv")
+
+
+# ---------------------------------------------------------------------------
+# Optional LLM client for evaluation judging
+# ---------------------------------------------------------------------------
+class EvalLLMClient:
+    """Optional LLM client for evaluation judging."""
+
+    def __init__(self):
+        self.api_key = os.environ.get("LLM_API_KEY", "")
+        self.base_url = os.environ.get("LLM_BASE_URL", "https://api.opencode.ai/v1")
+        self.model = os.environ.get("LLM_MODEL", "nemotron-3.5-super-vl-free")
+        self.enabled = bool(self.api_key)
+
+    def chat_completion(self, messages, temperature=0.3, max_tokens=800):
+        if not self.enabled:
+            return None
+        try:
+            payload = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/chat/completions",
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode("utf-8")
+                result = json.loads(body)
+                return result["choices"][0]["message"]["content"]
+        except Exception:
+            return None
+
+
+_llm_client = None
+
+
+def get_llm_client():
+    global _llm_client
+    if _llm_client is None:
+        _llm_client = EvalLLMClient()
+    return _llm_client
 
 
 class EvidenceStore:
@@ -76,7 +133,7 @@ def report_status(report, as_of):
     return "unavailable"
 
 
-def evaluate_case(store, request, row):
+def evaluate_case(store, request, row, llm_client):
     """Evaluate a single output row. Returns (verdict, reasons)."""
     case_id = request["case_id"]
     budget = float(request.get("budget_usd") or 0)
@@ -86,7 +143,9 @@ def evaluate_case(store, request, row):
     secondary_limit_raw = request.get("secondary_limit_pct")
     try:
         secondary_limit = (
-            float(secondary_limit_raw) if secondary_limit_raw not in (None, "") else None
+            float(secondary_limit_raw)
+            if secondary_limit_raw not in (None, "")
+            else None
         )
     except (ValueError, TypeError):
         secondary_limit = None
@@ -135,7 +194,6 @@ def evaluate_case(store, request, row):
         scope = scope_by_id[scope_id]
         scope_cap = scope.get("max_spend_usd")
 
-        # Ad-specific limit
         ad_limits = store.get_ad_limits(scope_id, ad_id)
         ad_cap = None
         for al in ad_limits:
@@ -143,9 +201,6 @@ def evaluate_case(store, request, row):
                 ad_cap = al["max_spend_usd"]
                 break
 
-        cap = float("inf")
-        if scope_cap is not None:
-            cap = min(cap, scope_cap)
         if ad_cap is not None and ad_cap == 0:
             verdict = "FAIL"
             reasons.append(f"Ad {ad_id} has zero spend cap in {scope_id}")
@@ -212,9 +267,6 @@ def evaluate_case(store, request, row):
         scope_id = m.get("scope", {}).get("scope_id")
         secondary = m.get("secondary", {})
         meets = secondary.get("meets_limit")
-        status = secondary.get("status")
-
-        # If this ad-scope is funded, secondary should pass (or be pending/unavailable)
         is_funded = any(
             a.get("ad_variant_id") == ad_id
             and a.get("scope", {}).get("scope_id") == scope_id
@@ -227,6 +279,16 @@ def evaluate_case(store, request, row):
                 f"({secondary.get('name')} {secondary.get('value')} "
                 f"{secondary_operator} {secondary_limit})"
             )
+
+    # --- LLM-assisted reasoning quality check ---
+    if llm_client.enabled:
+        judgment = _llm_judge_reasoning(request, row, allocations, metrics, llm_client)
+        if judgment:
+            if not judgment.get("passes", True):
+                verdict = "FAIL"
+                reasons.append(f"LLM reasoning check: {judgment.get('issue', 'unknown issue')}")
+            else:
+                reasons.append("LLM reasoning check: passed")
 
     # --- Check rationale exists ---
     rationale = row.get("rationale", "") or ""
@@ -244,8 +306,45 @@ def evaluate_case(store, request, row):
     return verdict, reasons
 
 
+def _llm_judge_reasoning(request, row, allocations, metrics, llm_client):
+    """Ask the LLM to judge the quality of the agent's reasoning."""
+    prompt = (
+        f"Evaluate this marketing allocation decision for reasoning quality.\n"
+        f"Client request: {request.get('question', '')}\n"
+        f"Objective: {request.get('objective')}\n"
+        f"Budget: ${request.get('budget_usd')}\n"
+        f"Secondary: {request.get('secondary_metric')} "
+        f"{request.get('secondary_operator')} {request.get('secondary_limit_pct')}\n"
+        f"Cutoff: {request.get('as_of')}\n"
+        f"Allocations: {json.dumps(allocations)}\n"
+        f"Metrics: {json.dumps(metrics)}\n"
+        f"Rationale: {row.get('rationale', '')}\n"
+        "\nCheck: (1) Does the allocation respect the secondary limit? "
+        "(2) Is the rationale consistent with the metrics? "
+        "(3) Are there any logical errors? "
+        "Respond with JSON: {\"passes\": true/false, \"issue\": \"description or null\"}"
+    )
+    result = llm_client.chat_completion(
+        [{"role": "user", "content": prompt}],
+        temperature=0.3,
+        max_tokens=400,
+    )
+    if result is None:
+        return None
+    try:
+        cleaned = result.strip()
+        if cleaned.startswith("```json"):
+            cleaned = cleaned[7:]
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+        return json.loads(cleaned.strip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
 def main():
     store = EvidenceStore(DATA_DIR)
+    llm_client = get_llm_client()
     try:
         with open(REQUESTS_FILE, newline="", encoding="utf-8") as f:
             requests = {r["case_id"]: r for r in csv.DictReader(f)}
@@ -260,10 +359,9 @@ def main():
             if not req:
                 results.append((case_id, "FAIL", ["Case not found in requests file"]))
                 continue
-            verdict, reasons = evaluate_case(store, req, row)
+            verdict, reasons = evaluate_case(store, req, row, llm_client)
             results.append((case_id, verdict, reasons))
 
-        # Write evaluation.md
         pass_count = sum(1 for _, v, _ in results if v == "PASS")
         fail_count = sum(1 for _, v, _ in results if v == "FAIL")
 
@@ -273,6 +371,7 @@ def main():
         lines.append(f"Total cases evaluated: {len(results)}")
         lines.append(f"Passed: {pass_count}")
         lines.append(f"Failed: {fail_count}")
+        lines.append(f"LLM-assisted judging: {'enabled' if llm_client.enabled else 'disabled'}")
         lines.append("")
         lines.append("## Verdicts")
         lines.append("")
@@ -290,7 +389,8 @@ def main():
             "Each case was checked for: valid JSON in all cells, one row per case_id, "
             "allocations within scope and ad spend caps, unallocated budget = budget - allocations, "
             "no negative unallocated, funded ads respect the secondary limit, "
-            "and a non-empty rationale."
+            "and a non-empty rationale. LLM-assisted judging was used to evaluate "
+            "reasoning quality when a model was available."
         )
 
         with open(EVAL_FILE, "w", encoding="utf-8") as f:

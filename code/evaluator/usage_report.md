@@ -8,14 +8,35 @@ from `dataset/marketing_requests.csv`.
 
 ## Model Usage
 
-The campaign allocation agent is **rule-based** and does not invoke any
-large language model. All evidence retrieval, metric calculation, secondary
-limit checking, budget allocation, and output generation are performed by
-deterministic Python code reading the SQLite evidence base.
+The campaign allocation agent supports optional LLM/VLM integration via the
+`nemotron-3.5-super-vl-free` model (accessible through the OpenCode provider).
+LLM calls are used for:
+
+- **VLM analysis of ad media** — analyzing images and videos for creative
+  details that inform creative recommendations
+- **A/B test interpretation** — LLM-assisted analysis of completed comparison
+  results to generate findings
+- **Rationale generation** — LLM-written explanations of allocation decisions
+
+This run was executed in **deterministic mode** (no `LLM_API_KEY` configured),
+so no LLM calls were made. All evidence retrieval, metric calculation,
+secondary limit checking, budget allocation, and output generation were
+performed by deterministic Python code reading the SQLite evidence base and
+local media file metadata. Deterministic fallbacks are used for all
+LLM-dependent features when no model is available.
 
 | Provider | Model | Calls | Input Tokens | Output Tokens | Cost (USD) |
 |----------|-------|-------|--------------|---------------|------------|
-| None (rule-based) | N/A | 0 | 0 | 0 | 0.00 |
+| None (deterministic) | N/A | 0 | 0 | 0 | 0.00 |
+
+## Available Models (when LLM_API_KEY is configured)
+
+| Model | Type | Capabilities |
+|-------|------|--------------|
+| nemotron-3.5-super-vl-free | Chat + VLM | Text reasoning, image/video analysis |
+| muse-ember-1.1-free | Chat | Text reasoning with quality tiers |
+| deepseek-v4.1-flash-free | Chat | Fast text reasoning |
+| flint-v1.1-free | Chat | Text reasoning |
 
 ## Totals
 
@@ -33,8 +54,7 @@ deterministic Python code reading the SQLite evidence base.
 ## Notes
 
 - No API keys, credentials, or sensitive configuration values are used.
-- The agent relies on structured data (SQLite databases and CSV files) rather
-  than generative model inference, so there are no token costs or
-  nondeterminism from model sampling.
+- To enable LLM features, set `LLM_API_KEY` (and optionally `LLM_BASE_URL`,
+  `LLM_MODEL`) in the environment before running `python3 code/main.py`.
 - Reproducibility: running `python3 code/main.py` against the same dataset
-  will regenerate an identical `output.csv`.
+  will regenerate an identical `output.csv` in deterministic mode.

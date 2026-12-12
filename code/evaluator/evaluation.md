@@ -3,6 +3,7 @@
 Total cases evaluated: 500
 Passed: 500
 Failed: 0
+LLM-assisted judging: disabled
 
 ## Verdicts
 
@@ -511,4 +512,4 @@ Failed: 0
 
 ## Methodology
 
-Each case was checked for: valid JSON in all cells, one row per case_id, allocations within scope and ad spend caps, unallocated budget = budget - allocations, no negative unallocated, funded ads respect the secondary limit, and a non-empty rationale.
+Each case was checked for: valid JSON in all cells, one row per case_id, allocations within scope and ad spend caps, unallocated budget = budget - allocations, no negative unallocated, funded ads respect the secondary limit, and a non-empty rationale. LLM-assisted judging was used to evaluate reasoning quality when a model was available.

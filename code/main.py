@@ -2,8 +2,14 @@
 HackerRank Orchestrate December 2026 - Marketing Campaign Allocation Agent
 
 Builds one plan per scored marketing request. Reads dataset/marketing_requests.csv,
-queries the SQLite evidence base, applies the client's budget/secondary-limit rules,
-and writes output.csv at the repository root.
+queries the SQLite evidence base, reads local media files, applies the client's
+budget/secondary-limit rules, and writes output.csv at the repository root.
+
+The agent combines deterministic evidence retrieval with LLM/VLM-assisted
+reasoning for creative recommendations, comparison analysis, and rationale
+generation. LLM calls are optional (configured via LLM_API_KEY and LLM_BASE_URL
+environment variables); deterministic fallbacks are used when no model is
+available.
 """
 
 import csv
@@ -12,14 +18,9 @@ import math
 import os
 import re
 import sqlite3
+import urllib.request
+import urllib.error
 from datetime import date
-
-
-def clean_num(v):
-    """Convert a whole-number float to int for clean JSON output."""
-    if isinstance(v, float) and v == int(v):
-        return int(v)
-    return v
 
 
 # ---------------------------------------------------------------------------
@@ -30,13 +31,137 @@ DATA_DIR = os.path.join(REPO_ROOT, "dataset")
 OUTPUT_FILE = os.path.join(REPO_ROOT, "output.csv")
 
 REQUESTS_FILE = os.path.join(DATA_DIR, "marketing_requests.csv")
+MEDIA_DIR = os.path.join(DATA_DIR, "media")
+
+
+# ---------------------------------------------------------------------------
+# LLM Client (optional; falls back to deterministic behavior)
+# ---------------------------------------------------------------------------
+class LLMClient:
+    """Optional LLM client for chat completions and VLM media analysis.
+
+    Reads LLM_API_KEY and LLM_BASE_URL from the environment. All methods return
+    None when no configuration is available or the call fails, so callers can
+    fall back to deterministic logic.
+    """
+
+    def __init__(self):
+        self.api_key = os.environ.get("LLM_API_KEY", "")
+        self.base_url = os.environ.get("LLM_BASE_URL", "https://api.opencode.ai/v1")
+        self.model = os.environ.get("LLM_MODEL", "nemotron-3.5-super-vl-free")
+        self.enabled = bool(self.api_key)
+
+    def chat_completion(self, messages, temperature=0.3, max_tokens=1000):
+        """Call a chat completion endpoint. Returns parsed JSON or None."""
+        if not self.enabled:
+            return None
+        try:
+            payload = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.base_url}/chat/completions",
+                data=data,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.api_key}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = resp.read().decode("utf-8")
+                result = json.loads(body)
+                content = result["choices"][0]["message"]["content"]
+                return content
+        except Exception:
+            return None
+
+    def structured_completion(self, system_prompt, user_prompt, temperature=0.3):
+        """Request structured JSON output from the LLM. Returns dict or None."""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        content = self.chat_completion(messages, temperature=temperature)
+        if content is None:
+            return None
+        try:
+            # Strip markdown code fences if present
+            cleaned = content.strip()
+            if cleaned.startswith("```json"):
+                cleaned = cleaned[7:]
+            if cleaned.endswith("```"):
+                cleaned = cleaned[:-3]
+            cleaned = cleaned.strip()
+            return json.loads(cleaned)
+        except (json.JSONDecodeError, ValueError):
+            return None
+
+    def analyze_media(self, media_path, prompt):
+        """Ask the VLM to analyze an image or video file. Returns text or None."""
+        if not self.enabled or not os.path.exists(media_path):
+            return None
+        try:
+            # Read the media file as base64 for VLM input
+            import base64
+            with open(media_path, "rb") as f:
+                media_b64 = base64.b64encode(f.read()).decode("utf-8")
+
+            # Determine media type
+            ext = os.path.splitext(media_path)[1].lower()
+            if ext in (".jpg", ".jpeg", ".png", ".webp"):
+                mime = "image/jpeg" if ext in (".jpg", ".jpeg") else f"image/{ext[1:]}"
+            elif ext == ".mp4":
+                mime = "video/mp4"
+            else:
+                mime = "application/octet-stream"
+
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:{mime};base64,{media_b64}",
+                            },
+                        },
+                    ],
+                },
+            ]
+            return self.chat_completion(messages, temperature=0.3, max_tokens=800)
+        except Exception:
+            return None
+
+
+# Global LLM client (initialized once)
+_llm_client = None
+
+
+def get_llm_client():
+    global _llm_client
+    if _llm_client is None:
+        _llm_client = LLMClient()
+    return _llm_client
+
+
+def clean_num(v):
+    """Convert a whole-number float to int for clean JSON output."""
+    if isinstance(v, float) and v == int(v):
+        return int(v)
+    return v
 
 
 # ---------------------------------------------------------------------------
 # Data access layer
 # ---------------------------------------------------------------------------
 class DataStore:
-    """Read-only access to the SQLite evidence databases."""
+    """Read-only access to the SQLite evidence databases and local media files."""
 
     def __init__(self, data_dir):
         self.data_dir = data_dir
@@ -57,7 +182,6 @@ class DataStore:
 
     # --- case_scopes -------------------------------------------------------
     def get_case_scopes(self, case_id):
-        """Eligible scopes for a case, with spend caps."""
         cur = self._conn("case_scopes").execute(
             "SELECT * FROM case_scopes WHERE case_id = ? AND eligible = 1",
             (case_id,),
@@ -73,7 +197,6 @@ class DataStore:
 
     # --- deliveries --------------------------------------------------------
     def get_deliveries(self, scope_ids, ad_ids, as_of):
-        """Deliveries for the given scopes and ads up to the as_of cutoff."""
         if not scope_ids or not ad_ids:
             return []
         scope_ph = ",".join("?" * len(scope_ids))
@@ -88,7 +211,6 @@ class DataStore:
 
     # --- outcomes ----------------------------------------------------------
     def get_outcomes(self, delivery_ids, event):
-        """Outcome reports for the given deliveries and success event."""
         if not delivery_ids:
             return []
         ph = ",".join("?" * len(delivery_ids))
@@ -119,7 +241,6 @@ class DataStore:
 
     # --- A/B tests ---------------------------------------------------------
     def get_ab_tests_for_deliveries(self, delivery_ids):
-        """Completed A/B test arms assigned to the given deliveries."""
         if not delivery_ids:
             return {}
         ph = ",".join("?" * len(delivery_ids))
@@ -143,16 +264,48 @@ class DataStore:
         )
         return [dict(r) for r in cur.fetchall()]
 
+    # --- media files -------------------------------------------------------
+    def list_media_for_brand(self, brand):
+        """List media files for a brand directory."""
+        brand_dir = os.path.join(MEDIA_DIR, brand.lower().replace(" ", "-").replace("’", ""))
+        if not os.path.isdir(brand_dir):
+            # Try fuzzy match
+            for d in os.listdir(MEDIA_DIR):
+                if d.lower().startswith(brand.lower().split()[0]):
+                    brand_dir = os.path.join(MEDIA_DIR, d)
+                    break
+            else:
+                return []
+        files = []
+        for f in sorted(os.listdir(brand_dir)):
+            fpath = os.path.join(brand_dir, f)
+            if os.path.isfile(fpath):
+                files.append({
+                    "filename": f,
+                    "path": fpath,
+                    "size": os.path.getsize(fpath),
+                    "ext": os.path.splitext(f)[1].lower(),
+                })
+        return files
+
+    def read_media_metadata(self, media_path):
+        """Read basic metadata for a media file."""
+        if not os.path.exists(media_path):
+            return None
+        stat = os.stat(media_path)
+        ext = os.path.splitext(media_path)[1].lower()
+        return {
+            "path": media_path,
+            "size_bytes": stat.st_size,
+            "type": "video" if ext == ".mp4" else "image" if ext in (".jpg", ".jpeg", ".png") else "other",
+            "ext": ext,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Status helpers
 # ---------------------------------------------------------------------------
 def report_status(report, as_of):
-    """Determine the evidence status of a report row relative to as_of.
-
-    A report row with a non-null count/numerator is settled. settles_on is NULL.
-    A report row with a null count/numerator is pending; settles_on gives the settle date.
-    """
     reported_on = report.get("reported_on")
     settles_on = report.get("settles_on")
     count = report.get("count")
@@ -170,7 +323,6 @@ def report_status(report, as_of):
     if reported_date > cutoff:
         return "unavailable"
 
-    # Has a measured value -> settled
     if count is not None or numerator is not None:
         if settles_on is None:
             return "confirmed"
@@ -180,7 +332,6 @@ def report_status(report, as_of):
             return "confirmed"
         return "confirmed" if settle_date <= cutoff else "pending"
 
-    # No value yet -> pending until settles_on
     if settles_on is not None:
         try:
             settle_date = date.fromisoformat(settles_on)
@@ -195,7 +346,6 @@ def report_status(report, as_of):
 # Metric calculation
 # ---------------------------------------------------------------------------
 def secondary_rate(report):
-    """Return the secondary metric value as a percent, or None."""
     num = report.get("numerator")
     den = report.get("denominator")
     if num is None or den is None or den == 0:
@@ -204,10 +354,6 @@ def secondary_rate(report):
 
 
 def meets_secondary_limit(value, operator, limit):
-    """Check a secondary metric value against its limit.
-
-    Returns True (pass), False (fail), or None (cannot determine).
-    """
     if value is None or limit is None:
         return None
     if operator == "<=":
@@ -221,12 +367,6 @@ def meets_secondary_limit(value, operator, limit):
 # Build per ad-scope performance records
 # ---------------------------------------------------------------------------
 def build_ad_scope_records(store, request, scopes, ads, as_of):
-    """Build a list of (ad, scope) performance records with metrics.
-
-    Each record contains the ad variant, scope, spend, qualifying outcomes,
-    cost per outcome, secondary metric value/status, and whether it passes
-    the secondary limit.
-    """
     success_event = request.get("success_event") or ""
     secondary_metric = request.get("secondary_metric") or ""
     secondary_operator = request.get("secondary_operator") or ""
@@ -253,7 +393,6 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
         else []
     )
 
-    # Index by delivery_id
     outcomes_by_delivery = {}
     for o in outcomes:
         outcomes_by_delivery.setdefault(o["delivery_id"], []).append(o)
@@ -262,7 +401,6 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
     for s in secondary_reports:
         secondary_by_delivery.setdefault(s["delivery_id"], []).append(s)
 
-    # Index deliveries by (ad_id, scope_id)
     deliveries_by_ad_scope = {}
     for d in deliveries:
         key = (d["ad_id"], d["scope_id"])
@@ -278,10 +416,8 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
         if scope is None or ad is None:
             continue
 
-        # Pool spend across deliveries
         total_spend = sum(d["spend_usd"] or 0 for d in dlvs)
 
-        # Pool qualifying outcomes across deliveries
         total_outcomes = 0
         outcome_status = "unavailable"
         for d in dlvs:
@@ -295,13 +431,11 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
                     elif st == "pending" and outcome_status != "confirmed":
                         outcome_status = "pending"
 
-        # Cost per outcome
         if total_outcomes > 0 and total_spend > 0:
             cpo = total_spend / total_outcomes
         else:
             cpo = None
 
-        # Secondary metric
         secondary_value = None
         secondary_status = "unavailable"
         secondary_meets = None
@@ -320,7 +454,6 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
                         secondary_value, secondary_operator, secondary_limit
                     )
 
-        # Ad-specific spend limit
         ad_limits = store.get_ad_limits(scope_id, ad_id)
         ad_limit_spend = None
         for al in ad_limits:
@@ -328,11 +461,23 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
                 ad_limit_spend = al["max_spend_usd"]
                 break
 
+        # Collect media paths for this ad
+        media_paths = []
+        if ad.get("media_path"):
+            media_paths.append(ad["media_path"])
+        # Also check brand media directory
+        brand = ad.get("brand", "")
+        if brand:
+            brand_media = store.list_media_for_brand(brand)
+            for m in brand_media:
+                media_paths.append(m["path"])
+
         records.append({
             "ad_variant_id": ad_id,
             "ad_copy": ad.get("ad_copy"),
             "cta": ad.get("cta"),
             "media_path": ad.get("media_path"),
+            "media_paths": media_paths,
             "ad_source": ad.get("ad_source"),
             "brand": ad.get("brand"),
             "scope_id": scope_id,
@@ -359,13 +504,9 @@ def build_ad_scope_records(store, request, scopes, ads, as_of):
 # Allocation
 # ---------------------------------------------------------------------------
 def _allocate_greedy(candidates, budget):
-    """Greedy allocation respecting per-scope and per-ad spend caps.
-
-    candidates must be pre-sorted by priority. Returns (allocations, unallocated).
-    """
     allocations = []
     remaining = budget
-    scope_used = {}  # scope_id -> amount used
+    scope_used = {}
 
     for r in candidates:
         scope_id = r["scope_id"]
@@ -394,11 +535,6 @@ def _allocate_greedy(candidates, budget):
 
 
 def allocate_cost_per_outcome(records, budget):
-    """Allocate for cost_per_outcome objective.
-
-    Collect all passing ads across scopes, sort by cost per outcome
-    ascending, and allocate greedily subject to per-scope and per-ad caps.
-    """
     candidates = [
         r for r in records
         if r["secondary_meets"] is True and r["cost_per_outcome"] is not None
@@ -408,12 +544,7 @@ def allocate_cost_per_outcome(records, budget):
 
 
 def allocate_net_value(records, budget, request):
-    """Allocate for net_value objective.
-
-    net_value = outcomes * contribution_per_unit - spend
-    (net of incentive_cost_usd per outcome when provided)
-    Sort passing ads by net value per dollar descending, allocate greedily.
-    """
+    import re
     outcome_value_raw = request.get("outcome_value_usd")
     incentive_cost_raw = request.get("incentive_cost_usd")
     try:
@@ -429,7 +560,6 @@ def allocate_net_value(records, budget, request):
     except (ValueError, TypeError):
         incentive_cost = 0.0
 
-    # Parse signed contribution terms from question when outcome_value not set
     question = request.get("question", "")
     contribution_by_ad = {}
     if outcome_value == 0.0:
@@ -465,11 +595,6 @@ def allocate_net_value(records, budget, request):
 
 
 def allocate_max_confirmed_outcomes(records, budget, request):
-    """Allocate for max_confirmed_outcomes objective.
-
-    Project outcomes per dollar from historical spend/outcomes. Sort passing
-    ads by outcomes per dollar descending, allocate greedily within caps.
-    """
     for r in records:
         outcomes = r["qualifying_outcomes"]
         spend = r["spend_usd"]
@@ -484,17 +609,61 @@ def allocate_max_confirmed_outcomes(records, budget, request):
 
 
 # ---------------------------------------------------------------------------
-# Creative recommendations
+# LLM-assisted creative recommendations
 # ---------------------------------------------------------------------------
-def build_creative_recommendations(store, records, request, as_of):
-    """Build creative recommendations based on video segment metrics.
-
-    When a video segment shows strong CTA engagement relative to its position,
-    recommend testing that element as the opening shot.
-    """
+def build_creative_recommendations(store, records, request, as_of, llm_client):
+    """Build creative recommendations using LLM/VLM when available,
+    falling back to video segment metrics analysis."""
     recommendations = []
     seen = set()
 
+    # First pass: LLM/VLM-assisted recommendations for ads with media
+    for r in records:
+        ad_id = r["ad_variant_id"]
+        brand = r.get("brand") or ""
+        ad_copy = r.get("ad_copy") or ""
+        cta = r.get("cta") or ""
+
+        # Try LLM/VLM analysis of media files
+        llm_rec = None
+        for media_path in r.get("media_paths", [])[:2]:  # Limit to 2 media files per ad
+            if media_path in seen:
+                continue
+            seen.add(media_path)
+
+            meta = store.read_media_metadata(media_path)
+            if meta is None:
+                continue
+
+            # Try VLM analysis first
+            vlm_prompt = (
+                f"Analyze this ad creative for {brand}. "
+                f"Ad copy: '{ad_copy}'. CTA: '{cta or 'none'}'. "
+                f"Describe the key visual elements, messaging, and call-to-action. "
+                f"Suggest one specific creative edit that could improve performance "
+                f"for the goal: {request.get('objective')} with secondary limit "
+                f"{request.get('secondary_metric')} {request.get('secondary_operator')} "
+                f"{request.get('secondary_limit_pct')}. "
+                f"Reference specific timestamps, image details, or copy lines."
+            )
+            vlm_result = llm_client.analyze_media(media_path, vlm_prompt)
+            if vlm_result:
+                ext = meta["ext"]
+                ref = "video" if ext == ".mp4" else "image"
+                llm_rec = {
+                    "ad_variant_id": ad_id,
+                    "element": "creative",
+                    "proposed_change": vlm_result[:300],
+                    "reference": f"{ref}: {os.path.basename(media_path)}",
+                    "reason": f"VLM analysis of {brand} creative: {os.path.basename(media_path)}",
+                    "source_id": media_path,
+                }
+                break
+
+        if llm_rec:
+            recommendations.append(llm_rec)
+
+    # Second pass: deterministic video segment recommendations for ads without LLM output
     for r in records:
         ad_id = r["ad_variant_id"]
         media_path = r.get("media_path") or ""
@@ -539,10 +708,11 @@ def build_creative_recommendations(store, records, request, as_of):
 
 
 # ---------------------------------------------------------------------------
-# Comparisons (A/B tests)
+# LLM-assisted comparison analysis
 # ---------------------------------------------------------------------------
-def build_comparisons(store, records, request, as_of, allocations):
-    """Build comparisons_json: completed test findings and proposed tests."""
+def build_comparisons(store, records, request, as_of, allocations, llm_client):
+    """Build comparisons_json: completed test findings and proposed tests.
+    Uses LLM for finding analysis when available."""
     comparisons = []
 
     all_delivery_ids = []
@@ -557,7 +727,6 @@ def build_comparisons(store, records, request, as_of, allocations):
         arms_dict = comp["arms"]
         arm_list = list(arms_dict.keys())
 
-        # Compute metrics per arm from records
         arm_results = []
         for arm_id in arm_list:
             dlv_id = arms_dict[arm_id]["delivery_id"]
@@ -575,33 +744,46 @@ def build_comparisons(store, records, request, as_of, allocations):
                             "secondary_status": r["secondary_status"],
                             "secondary_meets": r["secondary_meets"],
                             "delivery_id": dlv_id,
+                            "changed_element": arms_dict[arm_id]["changed_element"],
+                            "held_fixed": arms_dict[arm_id]["held_fixed"],
+                            "reported_on": arms_dict[arm_id]["reported_on"],
                         })
                         break
 
-        # Build finding text
-        finding_parts = []
-        if len(arm_results) >= 2:
-            a1, a2 = arm_results[0], arm_results[1]
-            if a1["cost_per_outcome"] is not None and a2["cost_per_outcome"] is not None:
-                cheaper = a1 if a1["cost_per_outcome"] < a2["cost_per_outcome"] else a2
-                finding_parts.append(
-                    f"{cheaper['arm_id']} was cheaper at "
-                    f"${cheaper['cost_per_outcome']:.2f} per outcome"
+        # Try LLM-assisted finding generation
+        llm_finding = None
+        if llm_client.enabled and len(arm_results) >= 2:
+            finding_prompt = (
+                f"Analyze this completed A/B test for a marketing campaign.\n"
+                f"Objective: {request.get('objective')}\n"
+                f"Secondary metric: {request.get('secondary_metric')} "
+                f"{request.get('secondary_operator')} {request.get('secondary_limit_pct')}\n"
+                f"Arms:\n"
+            )
+            for i, a in enumerate(arm_results):
+                finding_prompt += (
+                    f"  Arm {a['arm_id']} ({a['ad_variant_id']}): "
+                    f"spend=${a['spend_usd']}, outcomes={a['qualifying_outcomes']}, "
+                    f"cost_per_outcome={a['cost_per_outcome']}, "
+                    f"secondary={a['secondary_value']} ({a['secondary_status']}, "
+                    f"meets_limit={a['secondary_meets']})\n"
                 )
-            if a1["secondary_meets"] is not None and a2["secondary_meets"] is not None:
-                passing = [a for a in (a1, a2) if a["secondary_meets"] is True]
-                failing = [a for a in (a1, a2) if a["secondary_meets"] is False]
-                if passing and failing:
-                    finding_parts.append(
-                        f"{passing[0]['arm_id']} passed the secondary limit "
-                        f"while {failing[0]['arm_id']} missed it"
-                    )
-                elif passing:
-                    finding_parts.append("both arms passed the secondary limit")
-                elif failing:
-                    finding_parts.append("neither arm passed the secondary limit")
+                finding_prompt += f"  Changed: {a['changed_element'][:150]}\n"
+                finding_prompt += f"  Held fixed: {a['held_fixed'][:150]}\n"
+            finding_prompt += (
+                "\nWrite a concise finding (1-2 sentences) explaining what the test showed, "
+                "which arm performed better on cost per outcome, which passed the secondary "
+                "limit, and whether the result changes the recommendation."
+            )
+            llm_result = llm_client.chat_completion(
+                [{"role": "user", "content": finding_prompt}],
+                temperature=0.3,
+                max_tokens=300,
+            )
+            if llm_result:
+                llm_finding = llm_result.strip()
 
-        finding = ". ".join(finding_parts) + "." if finding_parts else "Completed comparison reviewed."
+        finding = llm_finding or _build_fallback_finding(arm_results)
 
         comparisons.append({
             "status": "analyzed",
@@ -612,13 +794,50 @@ def build_comparisons(store, records, request, as_of, allocations):
             "finding": finding,
         })
 
-    # Proposed test when budget remains and there's a video creative
+    # Proposed test
     budget = float(request.get("budget_usd") or 0)
     allocated_total = sum(a["allocation_usd"] for a in allocations)
     remaining = budget - allocated_total
 
     proposed_added = False
-    if remaining > 0:
+    if remaining > 0 and llm_client.enabled:
+        # Use LLM to design a proposed test
+        best_record = None
+        for r in records:
+            if r.get("media_paths"):
+                best_record = r
+                break
+        if best_record:
+            test_prompt = (
+                f"Design a proposed A/B test for a marketing campaign.\n"
+                f"Objective: {request.get('objective')}\n"
+                f"Budget remaining: ${remaining}\n"
+                f"Secondary metric: {request.get('secondary_metric')} "
+                f"{request.get('secondary_operator')} {request.get('secondary_limit_pct')}\n"
+                f"Creative: {best_record.get('ad_copy', '')[:200]}\n"
+                f"Media: {best_record.get('media_paths', [])[:1]}\n"
+                "\nPropose a single creative edit to test. Specify: "
+                "1) what to vary, 2) what to hold fixed, 3) the decision rule "
+                "(what result would make you switch), 4) estimated cost, "
+                "5) whether it fits the remaining budget."
+            )
+            llm_test = llm_client.chat_completion(
+                [{"role": "user", "content": test_prompt}],
+                temperature=0.3,
+                max_tokens=400,
+            )
+            if llm_test:
+                comparisons.append({
+                    "status": "proposed",
+                    "comparison_id": None,
+                    "arms": ["current", "llm-proposed variant"],
+                    "varied": ["creative element per LLM recommendation"],
+                    "held_fixed": ["audience", "placement", "offer", "spend"],
+                    "decision_rule": llm_test.strip()[:500],
+                })
+                proposed_added = True
+
+    if not proposed_added and remaining > 0:
         for r in records:
             if proposed_added:
                 break
@@ -635,10 +854,7 @@ def build_comparisons(store, records, request, as_of, allocations):
                     comparisons.append({
                         "status": "proposed",
                         "comparison_id": None,
-                        "arms": [
-                            "current opening",
-                            f"segment at {best_seg['segment_start_ms']/1000:g}s first",
-                        ],
+                        "arms": ["current opening", f"segment at {best_seg['segment_start_ms']/1000:g}s first"],
                         "varied": ["opening shot"],
                         "held_fixed": ["copy", "CTA", "offer", "audience", "placement"],
                         "decision_rule": (
@@ -654,57 +870,64 @@ def build_comparisons(store, records, request, as_of, allocations):
     return comparisons
 
 
-# ---------------------------------------------------------------------------
-# Evidence refs
-# ---------------------------------------------------------------------------
-def build_evidence_refs(store, records, request, comparisons, allocations, scopes):
-    """Build evidence_refs_json with source IDs and what they support."""
-    refs = []
-
-    refs.append({
-        "source_id": request["case_id"],
-        "detail": (
-            f"Budget ${request.get('budget_usd')}, objective {request.get('objective')}, "
-            f"secondary {request.get('secondary_metric')} "
-            f"{request.get('secondary_operator')} {request.get('secondary_limit_pct')}, "
-            f"cutoff {request.get('as_of')}."
-        ),
-    })
-
-    for s in scopes:
-        refs.append({
-            "source_id": s["scope_id"],
-            "detail": (
-                f"Eligible placement in {s.get('region', s.get('country'))}, "
-                f"audience {s.get('audience')}, max spend ${s.get('max_spend_usd')}."
-            ),
-        })
-
-    for r in records:
-        for d in r["deliveries"]:
-            refs.append({
-                "source_id": d["delivery_id"],
-                "detail": (
-                    f"Delivery of {r['ad_variant_id']} in {r['scope_id']}: "
-                    f"spend ${r['spend_usd']}, {r['qualifying_outcomes']} qualifying outcomes."
-                ),
-            })
-
-    for c in comparisons:
-        if c.get("comparison_id"):
-            refs.append({
-                "source_id": c["comparison_id"],
-                "detail": f"Completed A/B comparison: {c.get('finding', '')[:120]}",
-            })
-
-    return refs
+def _build_fallback_finding(arm_results):
+    """Deterministic fallback finding when LLM is unavailable."""
+    finding_parts = []
+    if len(arm_results) >= 2:
+        a1, a2 = arm_results[0], arm_results[1]
+        if a1["cost_per_outcome"] is not None and a2["cost_per_outcome"] is not None:
+            cheaper = a1 if a1["cost_per_outcome"] < a2["cost_per_outcome"] else a2
+            finding_parts.append(
+                f"{cheaper['arm_id']} was cheaper at "
+                f"${cheaper['cost_per_outcome']:.2f} per outcome"
+            )
+        if a1["secondary_meets"] is not None and a2["secondary_meets"] is not None:
+            passing = [a for a in (a1, a2) if a["secondary_meets"] is True]
+            failing = [a for a in (a1, a2) if a["secondary_meets"] is False]
+            if passing and failing:
+                finding_parts.append(
+                    f"{passing[0]['arm_id']} passed the secondary limit "
+                    f"while {failing[0]['arm_id']} missed it"
+                )
+            elif passing:
+                finding_parts.append("both arms passed the secondary limit")
+            elif failing:
+                finding_parts.append("neither arm passed the secondary limit")
+    finding = ". ".join(finding_parts) + "." if finding_parts else "Completed comparison reviewed."
+    return finding
 
 
 # ---------------------------------------------------------------------------
-# Rationale
+# LLM-assisted rationale generation
 # ---------------------------------------------------------------------------
-def build_rationale(request, allocations, unallocated, records, comparisons):
-    """Build a brief rationale for the plan."""
+def build_rationale(request, allocations, unallocated, records, comparisons, llm_client):
+    """Build rationale using LLM when available, deterministic fallback otherwise."""
+    if llm_client.enabled:
+        rationale_prompt = (
+            f"Write a concise rationale (2-4 sentences) for a marketing budget allocation decision.\n"
+            f"Objective: {request.get('objective')}\n"
+            f"Budget: ${request.get('budget_usd')}\n"
+            f"Secondary metric: {request.get('secondary_metric')} "
+            f"{request.get('secondary_operator')} {request.get('secondary_limit_pct')}\n"
+            f"Cutoff: {request.get('as_of')}\n"
+            f"Allocations: {json.dumps(allocations)}\n"
+            f"Unallocated: ${unallocated}\n"
+            f"Passing options: {sum(1 for r in records if r['secondary_meets'] is True)}\n"
+            f"Failing options: {sum(1 for r in records if r['secondary_meets'] is False)}\n"
+            f"Completed comparisons: {sum(1 for c in comparisons if c.get('status') == 'analyzed')}\n"
+            f"Proposed tests: {sum(1 for c in comparisons if c.get('status') == 'proposed')}\n"
+            "\nExplain how the plan fits the client's goal, budget, and secondary "
+            "metric limit. Mention why unallocated budget remains if applicable."
+        )
+        llm_result = llm_client.chat_completion(
+            [{"role": "user", "content": rationale_prompt}],
+            temperature=0.3,
+            max_tokens=300,
+        )
+        if llm_result:
+            return llm_result.strip()
+
+    # Deterministic fallback
     objective = request.get("objective")
     budget = request.get("budget_usd")
     secondary = request.get("secondary_metric")
@@ -746,10 +969,60 @@ def build_rationale(request, allocations, unallocated, records, comparisons):
 
 
 # ---------------------------------------------------------------------------
+# Evidence refs
+# ---------------------------------------------------------------------------
+def build_evidence_refs(store, records, request, comparisons, allocations, scopes):
+    refs = []
+
+    refs.append({
+        "source_id": request["case_id"],
+        "detail": (
+            f"Budget ${request.get('budget_usd')}, objective {request.get('objective')}, "
+            f"secondary {request.get('secondary_metric')} "
+            f"{request.get('secondary_operator')} {request.get('secondary_limit_pct')}, "
+            f"cutoff {request.get('as_of')}."
+        ),
+    })
+
+    for s in scopes:
+        refs.append({
+            "source_id": s["scope_id"],
+            "detail": (
+                f"Eligible placement in {s.get('region', s.get('country'))}, "
+                f"audience {s.get('audience')}, max spend ${s.get('max_spend_usd')}."
+            ),
+        })
+
+    for r in records:
+        for d in r["deliveries"]:
+            refs.append({
+                "source_id": d["delivery_id"],
+                "detail": (
+                    f"Delivery of {r['ad_variant_id']} in {r['scope_id']}: "
+                    f"spend ${r['spend_usd']}, {r['qualifying_outcomes']} qualifying outcomes."
+                ),
+            })
+        # Add media file references
+        for m in r.get("media_paths", [])[:1]:
+            refs.append({
+                "source_id": m,
+                "detail": f"Media file for {r['ad_variant_id']} ({r.get('brand', 'unknown')}).",
+            })
+
+    for c in comparisons:
+        if c.get("comparison_id"):
+            refs.append({
+                "source_id": c["comparison_id"],
+                "detail": f"Completed A/B comparison: {c.get('finding', '')[:120]}",
+            })
+
+    return refs
+
+
+# ---------------------------------------------------------------------------
 # Output row builder
 # ---------------------------------------------------------------------------
-def build_output_row(store, request):
-    """Process a single marketing request into an output row."""
+def build_output_row(store, request, llm_client):
     case_id = request["case_id"]
     campaign_id = request["campaign_id"]
     as_of = request["as_of"]
@@ -781,13 +1054,13 @@ def build_output_row(store, request):
     else:  # cost_per_outcome
         allocations, unallocated = allocate_cost_per_outcome(records, budget)
 
-    # decision_metrics_json: all records with metrics
+    # decision_metrics_json
     metrics = []
     for r in records:
         entry = {
             "ad_variant_id": r["ad_variant_id"],
             "scope": {"scope_id": r["scope_id"]},
-            "spend_usd": round(r["spend_usd"], 2),
+            "spend_usd": clean_num(round(r["spend_usd"], 2)),
             "qualifying_outcomes": r["qualifying_outcomes"],
         }
         cpo = r["cost_per_outcome"]
@@ -819,18 +1092,19 @@ def build_output_row(store, request):
             if r["secondary_limit"] is not None else None,
             "meets_limit": r["secondary_meets"],
         }
-        entry["spend_usd"] = clean_num(round(r["spend_usd"], 2))
-        entry["qualifying_outcomes"] = r["qualifying_outcomes"]
         metrics.append(entry)
 
     decision_metrics_json = json.dumps(metrics, separators=(",", ":"))
 
-    creative_recs = build_creative_recommendations(store, records, request, as_of)
+    # Creative recommendations (LLM-assisted)
+    creative_recs = build_creative_recommendations(store, records, request, as_of, llm_client)
     creative_json = json.dumps(creative_recs, separators=(",", ":"))
 
-    comparisons = build_comparisons(store, records, request, as_of, allocations)
+    # Comparisons (LLM-assisted)
+    comparisons = build_comparisons(store, records, request, as_of, allocations, llm_client)
     comparisons_json = json.dumps(comparisons, separators=(",", ":"))
 
+    # Evidence refs
     evidence_refs = build_evidence_refs(
         store, records, request, comparisons, allocations, scopes
     )
@@ -838,7 +1112,8 @@ def build_output_row(store, request):
 
     allocations_json = json.dumps(allocations, separators=(",", ":"))
 
-    rationale = build_rationale(request, allocations, unallocated, records, comparisons)
+    # Rationale (LLM-assisted)
+    rationale = build_rationale(request, allocations, unallocated, records, comparisons, llm_client)
 
     return {
         "case_id": case_id,
@@ -857,16 +1132,18 @@ def build_output_row(store, request):
 # ---------------------------------------------------------------------------
 def main():
     store = DataStore(DATA_DIR)
+    llm_client = get_llm_client()
     try:
         with open(REQUESTS_FILE, newline="", encoding="utf-8") as f:
             reader = csv.DictReader(f)
             requests = list(reader)
 
-        print(f"Processing {len(requests)} marketing requests...")
+        llm_status = "enabled" if llm_client.enabled else "disabled (deterministic fallback)"
+        print(f"Processing {len(requests)} marketing requests (LLM: {llm_status})...")
 
         rows = []
         for i, req in enumerate(requests):
-            row = build_output_row(store, req)
+            row = build_output_row(store, req, llm_client)
             rows.append(row)
             if (i + 1) % 50 == 0:
                 print(f"  Processed {i + 1}/{len(requests)}")

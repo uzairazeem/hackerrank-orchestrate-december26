@@ -22,8 +22,28 @@ code/
 ## Setup
 
 No external dependencies are required beyond Python 3. The agent reads the
-SQLite evidence databases and CSV files under `dataset/` and writes
-`output.csv` at the repository root.
+SQLite evidence databases and CSV files under `dataset/`, reads local media
+files under `dataset/media/`, and writes `output.csv` at the repository root.
+
+### Optional LLM/VLM Integration
+
+The agent supports LLM-assisted reasoning for creative recommendations,
+comparison analysis, and rationale generation. Configure via environment
+variables:
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `LLM_API_KEY` | API key for the LLM endpoint | (none) |
+| `LLM_BASE_URL` | Base URL for the LLM API | `https://api.opencode.ai/v1` |
+| `LLM_MODEL` | Model to use | `nemotron-3.5-super-vl-free` |
+
+When `LLM_API_KEY` is set, the agent uses the model for:
+- VLM analysis of ad media files (images/videos) for creative recommendations
+- LLM-assisted interpretation of completed A/B test results
+- LLM-generated rationale text
+
+When no API key is available, deterministic fallback logic is used for all
+features. The output is identical in structure either way.
 
 ```bash
 # From the repository root
